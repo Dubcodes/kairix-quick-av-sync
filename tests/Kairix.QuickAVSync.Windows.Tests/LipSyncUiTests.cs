@@ -12,10 +12,13 @@ public sealed class LipSyncUiTests
     private static readonly string Ui = File.ReadAllText(Path.Combine(RepositoryRoot(), "src", "Kairix.QuickAVSync", "MainWindow.xaml"));
 
     [Fact]
-    public void ExperimentalModeHasExplicitButtonShortcutAndNormalizedRoiOverlay()
+    public void ExperimentalModeHasAutomaticControlAnalyzeNowShortcutAndNormalizedRoiOverlay()
     {
         Assert.Contains("Speech / Lip Sync is experimental", Ui);
+        Assert.Contains("AutomationProperties.AutomationId=\"AutoLipSyncToggle\"", Ui);
+        Assert.Contains("AutomationProperties.AutomationId=\"AutoLipSyncOperationToggle\"", Ui);
         Assert.Contains("AutomationProperties.AutomationId=\"AnalyzeLipSyncButton\"", Ui);
+        Assert.Contains("Content=\"ANALYZE NOW  ·  L\"", Ui);
         Assert.Contains("Command=\"{Binding AnalyzeLipSyncCommand}\"", Ui);
         Assert.Contains("AutomationProperties.AutomationId=\"MouthRegionSelector\"", Ui);
         Assert.Contains("Region=\"{Binding MouthRegion}\"", Ui);
@@ -43,10 +46,12 @@ public sealed class LipSyncUiTests
             using (var service = new SettingsService(path)) service.Save(new AppSettings
             {
                 AnalysisMode = AnalysisModeKind.SpeechLipSync,
+                AutoLipSync = false,
                 MouthRegionByDevice = new() { ["device"] = new(.2, .5, .4, .25) }
             });
             using var reloaded = new SettingsService(path); var settings = reloaded.Load();
             Assert.Equal(AnalysisModeKind.SpeechLipSync, settings.AnalysisMode);
+            Assert.False(settings.AutoLipSync);
             Assert.Equal(new NormalizedMouthRegion(.2, .5, .4, .25), settings.MouthRegionByDevice["device"]);
             var json = File.ReadAllText(path);
             Assert.DoesNotContain("Waveform", json, StringComparison.OrdinalIgnoreCase);
@@ -54,6 +59,17 @@ public sealed class LipSyncUiTests
             Assert.DoesNotContain("VideoFrame", json, StringComparison.OrdinalIgnoreCase);
         }
         finally { if (File.Exists(path)) File.Delete(path); }
+    }
+
+    [Fact]
+    public void AutomaticLipSyncDefaultsEnabled() => Assert.True(new AppSettings().AutoLipSync);
+
+    [Fact]
+    public void AutomaticLipSyncTimerStartsWithTheOtherBoundedUiTimers()
+    {
+        var source = File.ReadAllText(Path.Combine(RepositoryRoot(), "src", "Kairix.QuickAVSync", "ViewModels", "MainViewModel.cs"));
+        Assert.Contains("_lipSyncTimer.Start()", source, StringComparison.Ordinal);
+        Assert.Contains("TimeSpan.FromSeconds(1)", source, StringComparison.Ordinal);
     }
 
     private static string RepositoryRoot()

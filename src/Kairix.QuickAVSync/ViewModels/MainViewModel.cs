@@ -67,6 +67,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private readonly ObservedSignalAnalyzer _signalAnalyzer = new();
     private readonly AudioLevelAccumulator _liveAudioMeter = new();
     private readonly SpeechLipSyncAnalyzer _lipSyncAnalyzer = new();
+    private readonly LipSyncTracker _lipSyncTracker = new();
     private readonly LipSyncAnalysisOwnership _lipSyncOwnership = new();
     private RollingBuffer<VideoFrame> _video = new(300, f => f.Timestamp.Ticks100ns);
     private RollingBuffer<AudioChunk> _audio = new(300, a => a.Timestamp.Ticks100ns);
@@ -75,7 +76,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private Task? _currentAnalysisTask, _signalAnalysisTask, _settingsReconnectTask;
     private CancellationTokenSource? _lipSyncCts;
     private Task? _lipSyncTask;
-    private readonly DispatcherTimer _memoryTimer, _audioMeterTimer;
+    private readonly DispatcherTimer _memoryTimer, _audioMeterTimer, _lipSyncTimer;
     private AppSettings _settings;
     private CaptureDeviceDescriptor? _selectedDevice;
     private CaptureFormatOption? _selectedCaptureFormat;
@@ -103,6 +104,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private IReadOnlyList<double> _reviewFrameTicks = [];
     private IReadOnlyList<LipSyncMarker> _lipSyncMarkers = [];
     private LipSyncAnalysisResult? _lipSyncAnalysis;
+    private LipSyncTrackerSnapshot _lipSyncTrackerSnapshot;
     private MediaTimestamp _lipSyncReference;
     private bool _lipSyncReview;
     private FrameTimingAnalysis? _timelineAnalysis;
@@ -184,6 +186,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         _settingsService = settingsService; _log = log;
         _settings = _settingsService.Load(); _transientDetector.Sensitivity = _settings.AudioSensitivity; _history.SetCapacity(_settings.SessionHistoryDepth); _backends = backends ?? [new WindowsCaptureBackend(_log), new SyntheticCaptureBackend()];
+        _lipSyncTrackerSnapshot = _lipSyncTracker.Current;
         _selectedVisualDetector = VisualDetectors.First(option => option.Kind == _settings.VisualDetector);
         _selectedAnalysisMode = AnalysisModes.First(option => option.Kind == _settings.AnalysisMode);
         foreach (var theme in ThemeManager.Themes) Themes.Add(theme);
@@ -208,10 +211,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         StepAudioNextCommand = new RelayCommand(_ => StepAudio(1));
         ToggleHoldCommand = new RelayCommand(_ => IsHold = !IsHold, _ => IsArmEnabled);
         SelectHistoryCommand = new RelayCommand(item => { if (item is SessionResult result) StartOwnedTask(LoadHistoryAsync(result), "history.load"); });
-        AnalyzeLipSyncCommand = new RelayCommand(_ => StartLipSyncAnalysis());
+        AnalyzeLipSyncCommand = new RelayCommand(_ => StartLipSyncAnalysis(manual: true));
         ResetMouthRegionCommand = new RelayCommand(_ => ResetMouthRegion());
         _memoryTimer = new DispatcherTimer(TimeSpan.FromSeconds(2), DispatcherPriority.Background, (_, _) => UpdateMemory(), Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher);
         _audioMeterTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(40), DispatcherPriority.Background, (_, _) => RefreshLiveAudioMeter(), Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher);
+        _lipSyncTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => TryStartAutomaticLipSync(), Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher);
     }
 
     public CaptureDeviceDescriptor? SelectedDevice
@@ -220,7 +224,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         set
         {
             if (!Set(ref _selectedDevice, value) || value is null) return;
-            SupersedeLipSyncAnalysis();
+            SupersedeLipSyncAnalysis(); ResetLipSyncTracking("Capture device changed");
             _settings.LastDeviceId = value.Id; _settings.LastDeviceName = value.FriendlyName;
             Changed(nameof(MouthRegion)); Changed(nameof(HasMouthRegion)); Changed(nameof(NeedsMouthRegion));
             _legacyReconstructionRequested = _settings.ReconstructFieldsByDevice.GetValueOrDefault(value.Id);
@@ -300,7 +304,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         set
         {
             if (value is null || !Set(ref _selectedAnalysisMode, value)) return;
-            SupersedeLipSyncAnalysis();
+            SupersedeLipSyncAnalysis(); ResetLipSyncTracking("Analysis mode changed");
             _settings.AnalysisMode = value.Kind;
             if (value.Kind != AnalysisModeKind.SpeechLipSync)
             {
@@ -323,12 +327,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             if (SelectedDevice is not { } device) return;
             var normalized = value.Normalize();
             if (MouthRegion == normalized) return;
+            SupersedeLipSyncAnalysis(); ResetLipSyncTracking("Mouth ROI changed");
             _settings.MouthRegionByDevice[device.Id] = normalized; Changed(); Changed(nameof(HasMouthRegion)); Changed(nameof(NeedsMouthRegion)); SaveSettings();
         }
     }
     private void ResetMouthRegion()
     {
         if (SelectedDevice is not { } device) return;
+        SupersedeLipSyncAnalysis(); ResetLipSyncTracking("Mouth ROI reset");
         _settings.MouthRegionByDevice.Remove(device.Id); Changed(nameof(MouthRegion)); Changed(nameof(HasMouthRegion)); Changed(nameof(NeedsMouthRegion)); SaveSettings();
     }
     public VisualDetectorOption? SelectedVisualDetector
@@ -339,7 +345,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             if (value is null || !Set(ref _selectedVisualDetector, value)) return;
             _settings.VisualDetector = value.Kind; SaveSettings();
             var mode = value.Kind == VisualDetectorKind.FlashTestSignal ? AnalysisModeKind.FlashTestSignal : AnalysisModeKind.HumanClap;
-            SupersedeLipSyncAnalysis(); _selectedAnalysisMode = AnalysisModes.First(option => option.Kind == mode); _settings.AnalysisMode = mode; Changed(nameof(SelectedAnalysisMode)); Changed(nameof(IsLipSyncMode)); Changed(nameof(IsClapAnalysisMode)); Changed(nameof(NeedsMouthRegion)); Changed(nameof(ConfidenceHeading)); Changed(nameof(ArmStateText)); Changed(nameof(IsArmEnabled));
+            SupersedeLipSyncAnalysis(); ResetLipSyncTracking("Visual detector mode changed"); _selectedAnalysisMode = AnalysisModes.First(option => option.Kind == mode); _settings.AnalysisMode = mode; Changed(nameof(SelectedAnalysisMode)); Changed(nameof(IsLipSyncMode)); Changed(nameof(IsClapAnalysisMode)); Changed(nameof(NeedsMouthRegion)); Changed(nameof(ConfidenceHeading)); Changed(nameof(ArmStateText)); Changed(nameof(IsArmEnabled));
             _log.Write("visual.engine", $"selected='{value.Display}'; applies to future analyses");
         }
     }
@@ -407,6 +413,17 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public bool AutoDetect { get => _settings.AutoDetect; set { if (_settings.AutoDetect != value) { _settings.AutoDetect = value; if (!value) IsHold = false; Changed(); Changed(nameof(ArmStateText)); Changed(nameof(IsArmEnabled)); CommandManager.InvalidateRequerySuggested(); SaveSettings(); } } }
     public bool AutoSpike { get => _settings.AutoSpike; set { if (_settings.AutoSpike != value) { _settings.AutoSpike = value; if (!value) IsHold = false; Changed(); Changed(nameof(ArmStateText)); Changed(nameof(IsArmEnabled)); CommandManager.InvalidateRequerySuggested(); SaveSettings(); } } }
     public bool AutoVisual { get => _settings.AutoVisual; set { if (_settings.AutoVisual != value) { _settings.AutoVisual = value; Changed(); SaveSettings(); } } }
+    public bool AutoLipSync
+    {
+        get => _settings.AutoLipSync;
+        set
+        {
+            if (_settings.AutoLipSync == value) return;
+            _settings.AutoLipSync = value;
+            if (!value) { SupersedeLipSyncAnalysis(); ResetLipSyncTracking("Automatic Lip Sync disabled"); }
+            Changed(); Changed(nameof(ArmStateText)); SaveSettings();
+        }
+    }
     public int VisualSensitivity { get => Math.Clamp(_settings.VisualSensitivity, 0, 100); set { var clamped = Math.Clamp(value, 0, 100); if (_settings.VisualSensitivity != clamped) { _settings.VisualSensitivity = clamped; Changed(); SaveSettings(); } } }
     public int AudioSensitivity { get => Math.Clamp(_settings.AudioSensitivity, 0, 100); set { var clamped = Math.Clamp(value, 0, 100); if (_settings.AudioSensitivity != clamped) { _settings.AudioSensitivity = clamped; _transientDetector.Sensitivity = clamped; Changed(); SaveSettings(); } } }
     public int SessionHistoryDepth
@@ -489,8 +506,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public double PlayheadMeasurementMs => _review is null ? 0 : VideoTimingCompensation.Calculate(_review.AudioMark, _review.Playhead, _review.VideoTimingOffset).SignedMilliseconds;
     public SyncResult? CurrentResult => _lipSyncReview ? _lipSyncAnalysis?.Result : _review?.CurrentResult;
     public SyncResult? CurrentRawResult => _lipSyncReview ? _lipSyncAnalysis?.RawResult : _review?.CurrentRawResult;
-    public string ResultModeText => _lipSyncReview ? "ESTIMATED LIP SYNC" : ReviewMeasurementPresentation.ResultModeText(_timelineAnalysis, _review?.ResultMode ?? ReviewResultMode.None);
-    public string ResultText => _lipSyncReview ? _lipSyncAnalysis?.Status ?? "LIP SYNC ANALYSIS" : ReviewMeasurementPresentation.ResultText(_timelineAnalysis, _review);
+    public string ResultModeText => _lipSyncReview
+        ? _isReview ? "ESTIMATED LIP SYNC · HISTORY" : $"ESTIMATED LIP SYNC · {_lipSyncTrackerSnapshot.StateText}"
+        : ReviewMeasurementPresentation.ResultModeText(_timelineAnalysis, _review?.ResultMode ?? ReviewResultMode.None);
+    public string ResultText => _lipSyncReview
+        ? _isReview ? _lipSyncAnalysis?.Status ?? "LIP SYNC HISTORY" : _lipSyncTrackerSnapshot.SupportText
+        : ReviewMeasurementPresentation.ResultText(_timelineAnalysis, _review);
     public string ResultSummaryText => string.IsNullOrEmpty(ResultModeText) ? ResultText : $"{ResultModeText}\n{ResultText}";
     public double SyncValue => _lipSyncReview && _lipSyncAnalysis?.Result is { } lip ? lip.SignedMilliseconds : ReviewMeasurementPresentation.SyncValue(_timelineAnalysis, _review);
     public string SyncValueText => CurrentResult is { TimingComparable: true } result && double.IsFinite(result.SignedMilliseconds)
@@ -498,11 +519,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public string TimelineIntegrityText => ReviewMeasurementPresentation.TimelineIntegrityText(_timelineAnalysis);
     public string ConfidenceText => _lipSyncReview ? (_lipSyncAnalysis?.Confidence is { } confidence ? $"{confidence:P0}" : "—") : _review?.AutoCandidate is not { } candidate ? "—" : $"{candidate.Confidence:P0}";
     public string ConfidenceHeading => IsLipSyncMode || _lipSyncReview ? "LIP SYNC CONFIDENCE" : "VISUAL CONFIDENCE";
+    public string LipSyncStateText => _lipSyncTrackerSnapshot.StateText;
+    public string LipSyncSupportText => _lipSyncTrackerSnapshot.SupportText;
+    public string LipSyncLiveValueText => _lipSyncTrackerSnapshot.Result is { } result ? $"{result.SignedMilliseconds:+0.0;-0.0;0.0} ms" : "—";
     public string ReviewPosition
     {
         get
         {
-            if (_lipSyncReview && _reviewFrames.Count > 0) return $"{_playheadIndex + 1} / {_reviewFrames.Count} · LIP SYNC REVIEW";
+            if (_lipSyncReview && _isReview && _reviewFrames.Count > 0) return $"{_playheadIndex + 1} / {_reviewFrames.Count} · LIP SYNC REVIEW";
+            if (_lipSyncReview && !_isReview) return "LIVE · AUTO LIP SYNC";
             if (!_isReview || _reviewFrames.Count == 0 || _review is null) return "LIVE";
             var measurement = VideoTimingCompensation.Calculate(_review.AudioMark, _review.Playhead, _review.VideoTimingOffset);
             return $"{_playheadIndex + 1} / {_reviewFrames.Count} · {FieldLabel(_reviewFrames[_playheadIndex])} · {(measurement.TimingComparable ? $"{measurement.SignedMilliseconds:+0.0;-0.0;0} ms" : "TIMING NOT CORRELATED")}";
@@ -521,7 +546,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     // Hold is session-only and must never overwrite the capture readiness state.
     public bool IsHold { get => _isHold; set { if (Set(ref _isHold, value)) Changed(nameof(ArmStateText)); } }
     public bool IsArmEnabled => !IsLipSyncMode && AutoDetect && AutoSpike;
-    public string ArmStateText => IsLipSyncMode ? "ON-DEMAND LIP SYNC" : !AutoDetect ? "AUTO OFF" : !AutoSpike ? "TRIGGER OFF" : IsHold ? "HOLD" : "ARMED";
+    public string ArmStateText => IsLipSyncMode ? AutoLipSync ? "AUTO LIP SYNC" : "LIP SYNC MANUAL" : !AutoDetect ? "AUTO OFF" : !AutoSpike ? "TRIGGER OFF" : IsHold ? "HOLD" : "ARMED";
     public bool IsInReview => _isReview;
     public string RuntimeHealthText => _runtimeHealthText;
     public string VersionText => Services.BuildIdentity.Current.SemanticVersion;
@@ -539,7 +564,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         await RefreshDevicesAsync();
         if (Volatile.Read(ref _disposing) != 0) return;
-        UpdateMemory(); _memoryTimer.Start(); _audioMeterTimer.Start(); await ReconnectAsync();
+        UpdateMemory(); _memoryTimer.Start(); _audioMeterTimer.Start(); _lipSyncTimer.Start(); await ReconnectAsync();
     }
     private async Task RefreshDevicesAsync()
     {
@@ -764,7 +789,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     private async Task ClearCurrentMediaStateAsync()
     {
-        Interlocked.Increment(ref _captureGeneration); await CancelLipSyncAnalysisAsync(); await CancelCurrentAnalysisAsync(); await CancelSignalAnalysisAsync(); _isReview = false; _manualReview = false; _automaticAnalysisRunning = false; _lipSyncReview = false; _lipSyncAnalysis = null; LipSyncMarkers = []; Changed(nameof(IsInReview)); _review = null; _reviewFrames = []; _playheadIndex = 0; _lastAudioEndTicks = long.MinValue; _audioContinuityFaults = 0; Interlocked.Exchange(ref _temporalVideoCount, 0); Interlocked.Exchange(ref _displayedPreviewCount, 0); Interlocked.Exchange(ref _audioChunkCount, 0); Interlocked.Exchange(ref _lastTemporalStopwatchTicks, 0); Interlocked.Exchange(ref _lastPreviewStopwatchTicks, 0); Interlocked.Exchange(ref _lastAudioStopwatchTicks, 0); Interlocked.Exchange(ref _videoStallReported, 0);
+        Interlocked.Increment(ref _captureGeneration); await CancelLipSyncAnalysisAsync(); await CancelCurrentAnalysisAsync(); await CancelSignalAnalysisAsync(); _isReview = false; _manualReview = false; _automaticAnalysisRunning = false; ResetLipSyncTracking("Capture generation changed"); Changed(nameof(IsInReview)); _review = null; _reviewFrames = []; _playheadIndex = 0; _lastAudioEndTicks = long.MinValue; _audioContinuityFaults = 0; Interlocked.Exchange(ref _temporalVideoCount, 0); Interlocked.Exchange(ref _displayedPreviewCount, 0); Interlocked.Exchange(ref _audioChunkCount, 0); Interlocked.Exchange(ref _lastTemporalStopwatchTicks, 0); Interlocked.Exchange(ref _lastPreviewStopwatchTicks, 0); Interlocked.Exchange(ref _lastAudioStopwatchTicks, 0); Interlocked.Exchange(ref _videoStallReported, 0);
         Interlocked.Exchange(ref _pendingPreview, null); ClearVideoImage(); AutoThumbnail = null; Waveform = []; ReviewFrameTicks = []; _timelineAnalysis = null; FormatText = "Format not negotiated"; TimingText = "TIMING NOT AVAILABLE"; _liveAudioMeter.Reset(); _audioLeftDbfs = AudioLevelAccumulator.FloorDbfs; _audioRightDbfs = AudioLevelAccumulator.FloorDbfs; _liveAudioSampleRate = 0; _liveAudioChannels = 0; RefreshLiveAudioMeter(); NotifyMarkers();
     }
 
@@ -1001,19 +1026,29 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         StartOwnedTask(StartEventAsync(new(latest.Timestamp.Ticks100ns + latest.Duration.Ticks / 2, latest.Timestamp.Quality, latest.Timestamp.ClockDomain), false), "review.start");
     }
 
-    private void StartLipSyncAnalysis()
+    private void TryStartAutomaticLipSync()
+    {
+        if (!LipSyncAutoSchedule.ShouldStart(Volatile.Read(ref _disposing) != 0, AutoLipSync, IsLipSyncMode, HasMouthRegion,
+                _isReview, _capture is not null && _captureStatus == CaptureStatus.Running, _lipSyncTask is not null)) return;
+        StartLipSyncAnalysis(manual: false);
+    }
+
+    private void StartLipSyncAnalysis(bool manual)
     {
         if (!HasMouthRegion) { Status = "Set mouth area to analyze lip sync"; return; }
         if (SelectedDevice is not { } device || !IsLipSyncMode) return;
-        var previousTask = _lipSyncTask; _lipSyncCts?.Cancel();
+        if (_isReview) { Status = "LIP SYNC · RETURN TO LIVE VIEW TO ANALYZE"; return; }
+        if (!manual && _lipSyncTask is not null) return;
+        var previousTask = manual ? _lipSyncTask : null;
+        if (manual) _lipSyncCts?.Cancel();
         var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token); _lipSyncCts = cts;
         var ticket = _lipSyncOwnership.Begin(Volatile.Read(ref _captureGeneration), device.Id, AnalysisModeKind.SpeechLipSync);
-        var task = AnalyzeLipSyncAsync(previousTask, ticket, MouthRegion, EffectiveVideoTimingOffset, cts);
+        var task = AnalyzeLipSyncAsync(previousTask, ticket, MouthRegion, EffectiveVideoTimingOffset, cts, manual);
         _lipSyncTask = task; ObserveTask(task, "lip-sync.analysis");
     }
 
     private async Task AnalyzeLipSyncAsync(Task? previousTask, LipSyncAnalysisTicket ticket, NormalizedMouthRegion deviceRegion,
-        VideoTimingOffset timingOffset, CancellationTokenSource owner)
+        VideoTimingOffset timingOffset, CancellationTokenSource owner, bool manual)
     {
         try
         {
@@ -1024,28 +1059,41 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             var endTicks = videoSnapshot[^1].Timestamp.Ticks100ns; var startTicks = endTicks - TimeSpan.FromSeconds(5).Ticks;
             var frames = videoSnapshot.Where(frame => frame.Timestamp.Ticks100ns >= startTicks).ToArray();
             var chunks = audioSnapshot.Where(chunk => chunk.Timestamp.Ticks100ns + chunk.Duration.Ticks >= startTicks && chunk.Timestamp.Ticks100ns <= endTicks).ToArray();
-            if (IsLipSyncTicketCurrent(ticket)) Status = "ANALYZING SPEECH / LIP SYNC…";
+            if (IsLipSyncTicketCurrent(ticket) && manual) Status = "ANALYZING SPEECH / LIP SYNC…";
             var analysis = await _lipSyncAnalyzer.AnalyzeAsync(frames, chunks, deviceRegion, timingOffset, owner.Token);
             if (!IsLipSyncTicketCurrent(ticket)) return;
 
-            await CancelCurrentAnalysisAsync().ConfigureAwait(true); if (!IsLipSyncTicketCurrent(ticket)) return; FinalizeCurrentEvent();
-            _lipSyncReference = new((startTicks + endTicks) / 2, frames[^1].Timestamp.Quality, frames[^1].Timestamp.ClockDomain);
-            _lipSyncAnalysis = analysis; LipSyncMarkers = analysis.Markers; _lipSyncReview = true;
-            _review = null; _reviewFrames = frames; _timelineAnalysis = null; _isReview = true; _manualReview = false; IsHold = true;
-            Waveform = _waveformBuilder.Build(chunks, _lipSyncReference, TimeSpan.FromSeconds(2.5), 900);
-            ReviewFrameTicks = frames.Select(frame => (frame.Timestamp.Ticks100ns - _lipSyncReference.Ticks100ns) / 10_000d).ToArray();
-            _playheadIndex = analysis.Markers.FirstOrDefault(marker => marker.IsPrimary) is { } primary ? FindNearest(frames, primary.VisualTimestamp) : Math.Max(0, frames.Length - 1);
-            if (frames.Length > 0) SetVideoFrame(frames[_playheadIndex]);
-            Status = analysis.HasEstimate ? "REVIEW · ESTIMATED LIP SYNC · HOLD" : "REVIEW · LIP SYNC INCONCLUSIVE · HOLD";
-            LastEventDiagnosticsText = DescribeLipSyncDiagnostics(analysis, deviceRegion);
-            _log.Write("lip-sync.analysis", LastEventDiagnosticsText.Replace(Environment.NewLine, " | "));
+            _lipSyncTrackerSnapshot = _lipSyncTracker.Add(analysis);
+            _lipSyncReview = true;
             if (analysis.HasEstimate)
             {
-                var snapshot = LipSyncHistorySnapshotFactory.Create(_lipSyncReference, frames, Waveform, ReviewFrameTicks, analysis);
-                _history.Add(new(DateTime.Now, analysis.Result!, analysis.Confidence, analysis.RawResult, timingOffset.Milliseconds, timingOffset.Source,
-                    LipSyncSnapshot: snapshot, AnalysisLabel: $"Lip Sync · {analysis.Markers.Count} markers · {analysis.Confidence:P0}")); RefreshRecentResults();
+                _lipSyncReference = new((startTicks + endTicks) / 2, frames[^1].Timestamp.Quality, frames[^1].Timestamp.ClockDomain);
+                LipSyncMarkers = analysis.Markers;
+                Waveform = _waveformBuilder.Build(chunks, _lipSyncReference, TimeSpan.FromSeconds(2.5), 900);
+                ReviewFrameTicks = frames.Select(frame => (frame.Timestamp.Ticks100ns - _lipSyncReference.Ticks100ns) / 10_000d).ToArray();
             }
-            Changed(nameof(IsInReview)); Changed(nameof(HalfWindow)); Changed(nameof(LipSyncReferenceTicks)); Changed(nameof(ConfidenceHeading)); ShowPlayhead(); NotifyMarkers();
+            var presentation = analysis with
+            {
+                Result = _lipSyncTrackerSnapshot.Result,
+                RawResult = _lipSyncTrackerSnapshot.RawResult,
+                Confidence = _lipSyncTrackerSnapshot.Confidence,
+                Markers = analysis.HasEstimate ? analysis.Markers : LipSyncMarkers,
+                Status = $"Estimated Lip Sync · {_lipSyncTrackerSnapshot.StateText}"
+            };
+            _lipSyncAnalysis = presentation;
+            Status = $"LIP SYNC · {_lipSyncTrackerSnapshot.StateText}";
+            LastEventDiagnosticsText = DescribeLipSyncDiagnostics(analysis, deviceRegion, _lipSyncTrackerSnapshot, manual);
+            _log.Write("lip-sync.analysis", LastEventDiagnosticsText.Replace(Environment.NewLine, " | "));
+            if (analysis.HasEstimate && _lipSyncTrackerSnapshot.ShouldCreateHistoryEntry && _lipSyncTrackerSnapshot.Result is not null)
+            {
+                var historyAnalysis = presentation with { Markers = analysis.Markers };
+                var snapshot = LipSyncHistorySnapshotFactory.Create(_lipSyncReference, frames, Waveform, ReviewFrameTicks, historyAnalysis);
+                _history.Add(new(DateTime.Now, _lipSyncTrackerSnapshot.Result, _lipSyncTrackerSnapshot.Confidence, _lipSyncTrackerSnapshot.RawResult,
+                    timingOffset.Milliseconds, timingOffset.Source, LipSyncSnapshot: snapshot,
+                    AnalysisLabel: $"Lip Sync {_lipSyncTrackerSnapshot.StateText} · {_lipSyncTrackerSnapshot.SupportingWindows} windows"));
+                RefreshRecentResults();
+            }
+            Changed(nameof(HalfWindow)); Changed(nameof(LipSyncReferenceTicks)); Changed(nameof(ConfidenceHeading)); NotifyMarkers();
         }
         catch (OperationCanceledException) { }
         finally
@@ -1058,13 +1106,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private bool IsLipSyncTicketCurrent(LipSyncAnalysisTicket ticket) => _lipSyncOwnership.CanCommit(ticket,
         Volatile.Read(ref _captureGeneration), SelectedDevice?.Id, SelectedAnalysisMode?.Kind ?? AnalysisModeKind.HumanClap, Volatile.Read(ref _disposing) != 0);
 
-    private static string DescribeLipSyncDiagnostics(LipSyncAnalysisResult analysis, NormalizedMouthRegion roi) =>
-        $"Speech / Lip Sync · {analysis.Status}\nWindow {analysis.AnalysisWindowMilliseconds:0} ms · video frames {analysis.VideoFrameCount} · audio bins {analysis.AudioFeatureBinCount}\n" +
+    private static string DescribeLipSyncDiagnostics(LipSyncAnalysisResult analysis, NormalizedMouthRegion roi, LipSyncTrackerSnapshot tracker, bool manual) =>
+        $"Speech / Lip Sync · {(manual ? "manual" : "automatic")} window · {analysis.Status}\nWindow {analysis.AnalysisWindowMilliseconds:0} ms · video frames {analysis.VideoFrameCount} · audio bins {analysis.AudioFeatureBinCount}\n" +
         $"ROI {roi.X:0.000},{roi.Y:0.000} {roi.Width:0.000}×{roi.Height:0.000}\n" +
         $"Best lag raw {analysis.BestRawLagMilliseconds?.ToString("+0.0;-0.0;0.0") ?? "—"} ms · corrected {analysis.BestCorrectedLagMilliseconds?.ToString("+0.0;-0.0;0.0") ?? "—"} ms · compensation {analysis.VideoTimingOffsetTicks100ns / 10_000d:+0.0;-0.0;0.0} ms ({analysis.VideoTimingOffsetSource})\n" +
         $"Correlation best {analysis.BestCorrelationScore?.ToString("0.000") ?? "—"} · competitor {analysis.CompetingCorrelationScore?.ToString("0.000") ?? "—"} · margin {analysis.CorrelationMargin?.ToString("P1") ?? "—"}\n" +
         $"Candidate events visual/audio {analysis.VisualEventCount}/{analysis.AudioEventCount} · accepted {analysis.Markers.Count} · rejected/outlier {analysis.RejectedMarkerCount}\n" +
-        $"Aggregate raw {analysis.RawResult?.SignedMilliseconds.ToString("+0.0;-0.0;0.0") ?? "—"} ms · corrected {analysis.Result?.SignedMilliseconds.ToString("+0.0;-0.0;0.0") ?? "—"} ms · spread {analysis.SpreadMilliseconds?.ToString("0.0") ?? "—"} ms · confidence {analysis.Confidence?.ToString("P0") ?? "—"} · runtime {analysis.Runtime.TotalMilliseconds:0.0} ms";
+        $"Aggregate raw {analysis.RawResult?.SignedMilliseconds.ToString("+0.0;-0.0;0.0") ?? "—"} ms · corrected {analysis.Result?.SignedMilliseconds.ToString("+0.0;-0.0;0.0") ?? "—"} ms · spread {analysis.SpreadMilliseconds?.ToString("0.0") ?? "—"} ms · confidence {analysis.Confidence?.ToString("P0") ?? "—"} · runtime {analysis.Runtime.TotalMilliseconds:0.0} ms\n" +
+        $"Window {(tracker.RecentWindows.LastOrDefault()?.Accepted == true ? "accepted" : "rejected")} · reason {tracker.RecentWindows.LastOrDefault()?.Status ?? analysis.Status}\n" +
+        $"Tracker {tracker.StateText} · recent accepted [{string.Join(", ", tracker.RecentWindows.Where(item => item.Accepted).Select(item => item.CorrectedMilliseconds!.Value.ToString("+0.0;-0.0;0.0")))}] · support {tracker.SupportingWindows}/{Math.Min(5, tracker.RecentWindowCount)} · consensus {tracker.Result?.SignedMilliseconds.ToString("+0.0;-0.0;0.0") ?? "—"} ms · spread {tracker.ConsensusSpreadMilliseconds?.ToString("0.0") ?? "—"} ms · confidence {tracker.Confidence?.ToString("P0") ?? "—"} · unusable {tracker.ConsecutiveUnusableWindows} · last stable {tracker.LastStableResult?.SignedMilliseconds.ToString("+0.0;-0.0;0.0") ?? "—"} ms · reason {tracker.Reason}";
     public void SelectAudioPoint(double relativeMs)
     {
         if (_review is null) return; ReviewMeasurementPresentation.EnterManualPreview(_review); _review.MoveAudioMark(relativeMs, HalfWindow); NotifyMarkers();
@@ -1158,7 +1208,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private async Task ResumeLiveAsync()
     {
         await CancelLipSyncAnalysisAsync().ConfigureAwait(true); await CancelCurrentAnalysisAsync().ConfigureAwait(true);
-        FinalizeCurrentEvent(); _isReview = false; _manualReview = false; _automaticAnalysisRunning = false; _lipSyncReview = false; _lipSyncAnalysis = null; LipSyncMarkers = []; Changed(nameof(IsInReview)); Changed(nameof(HalfWindow)); _log.Write("viewer.state", $"REVIEW -> LIVE reason=live-view generation={_captureGeneration}"); _review = null; _timelineAnalysis = null; Waveform = []; ReviewFrameTicks = []; AutoThumbnail = null; Status = AuthoritativeCaptureStatus(); NotifyMarkers();
+        FinalizeCurrentEvent(); _isReview = false; _manualReview = false; _automaticAnalysisRunning = false; ResetLipSyncTracking("Returned to live view"); Changed(nameof(IsInReview)); Changed(nameof(HalfWindow)); _log.Write("viewer.state", $"REVIEW -> LIVE reason=live-view generation={_captureGeneration}"); _review = null; _timelineAnalysis = null; Waveform = []; ReviewFrameTicks = []; AutoThumbnail = null; Status = AuthoritativeCaptureStatus(); NotifyMarkers();
     }
     private void FinalizeCurrentEvent()
     {
@@ -1192,6 +1242,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _playheadIndex = FindNearest(_reviewFrames, snapshot.AutoCandidate.Timestamp); AutoThumbnail = ToBitmap(snapshot.AutoCandidate.Frame);
         _isReview = true; _manualReview = false; _automaticAnalysisRunning = false; Changed(nameof(IsInReview)); Status = "REVIEW · HISTORY REVIEW · HOLD";
         ShowPlayhead(); NotifyMarkers();
+    }
+    private void ResetLipSyncTracking(string reason)
+    {
+        _lipSyncTrackerSnapshot = _lipSyncTracker.Reset(reason); _lipSyncReview = IsLipSyncMode; _lipSyncAnalysis = null;
+        if (!_isReview) { LipSyncMarkers = []; Waveform = []; ReviewFrameTicks = []; }
+        Changed(nameof(LipSyncStateText)); Changed(nameof(LipSyncSupportText)); Changed(nameof(LipSyncLiveValueText)); NotifyMarkers();
     }
     private void SupersedeLipSyncAnalysis() { _lipSyncOwnership.Supersede(); _lipSyncCts?.Cancel(); }
     private async Task CancelLipSyncAnalysisAsync()
@@ -1237,7 +1293,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _ = dispatcher.BeginInvoke(action, priority);
     }
     private string AuthoritativeCaptureStatus() => _captureStatus switch { CaptureStatus.Running => _captureStatusText, CaptureStatus.Starting => _captureStatusText, CaptureStatus.DeviceLost => "CAPTURE DEVICE LOST", CaptureStatus.Failed => "CAPTURE FAILED", CaptureStatus.Stopping => "STOPPING", CaptureStatus.Stopped => "CAPTURE STOPPED", _ => "CAPTURE NOT READY" };
-    private void NotifyMarkers() { Changed(nameof(AudioMarkerMs)); Changed(nameof(AutoVisualMs)); Changed(nameof(VisualMarkerMs)); Changed(nameof(LipSyncMarkers)); Changed(nameof(CurrentResult)); Changed(nameof(CurrentRawResult)); Changed(nameof(ResultModeText)); Changed(nameof(ResultText)); Changed(nameof(ResultSummaryText)); Changed(nameof(SyncValue)); Changed(nameof(SyncValueText)); Changed(nameof(ConfidenceText)); Changed(nameof(ConfidenceHeading)); Changed(nameof(PlayheadMs)); Changed(nameof(PlayheadMeasurementMs)); Changed(nameof(ReviewPosition)); Changed(nameof(RawMeasurementText)); Changed(nameof(TimingCorrectionText)); Changed(nameof(TimelineIntegrityText)); Changed(nameof(ReviewTimingText)); Changed(nameof(CaptureTransportText)); Changed(nameof(TimestampPhaseText)); Changed(nameof(ContentWarningText)); Changed(nameof(AboutTimingDiagnosticsText)); }
+    private void NotifyMarkers() { Changed(nameof(AudioMarkerMs)); Changed(nameof(AutoVisualMs)); Changed(nameof(VisualMarkerMs)); Changed(nameof(LipSyncMarkers)); Changed(nameof(CurrentResult)); Changed(nameof(CurrentRawResult)); Changed(nameof(ResultModeText)); Changed(nameof(ResultText)); Changed(nameof(ResultSummaryText)); Changed(nameof(SyncValue)); Changed(nameof(SyncValueText)); Changed(nameof(ConfidenceText)); Changed(nameof(ConfidenceHeading)); Changed(nameof(LipSyncStateText)); Changed(nameof(LipSyncSupportText)); Changed(nameof(LipSyncLiveValueText)); Changed(nameof(PlayheadMs)); Changed(nameof(PlayheadMeasurementMs)); Changed(nameof(ReviewPosition)); Changed(nameof(RawMeasurementText)); Changed(nameof(TimingCorrectionText)); Changed(nameof(TimelineIntegrityText)); Changed(nameof(ReviewTimingText)); Changed(nameof(CaptureTransportText)); Changed(nameof(TimestampPhaseText)); Changed(nameof(ContentWarningText)); Changed(nameof(AboutTimingDiagnosticsText)); }
 
     private void SetVideoFrame(VideoFrame frame)
     {
@@ -1335,6 +1391,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     }
     private void ApplyTimingOffsetChange()
     {
+        SupersedeLipSyncAnalysis(); ResetLipSyncTracking("Video timing compensation changed");
         var offset = EffectiveVideoTimingOffset;
         if (_review is { } review)
         {
@@ -1413,7 +1470,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _disposing, 1) != 0) return;
         _log.Write("shutdown", "View model disposal started; canceling capture lifetime.");
-        _lifetimeCts.Cancel(); _memoryTimer.Stop(); _audioMeterTimer.Stop(); _settingsReconnectCts?.Cancel(); SaveSettings(immediate: true);
+        _lifetimeCts.Cancel(); _memoryTimer.Stop(); _audioMeterTimer.Stop(); _lipSyncTimer.Stop(); _settingsReconnectCts?.Cancel(); SaveSettings(immediate: true);
         await CancelLipSyncAnalysisAsync(); await CancelCurrentAnalysisAsync(); await CancelSignalAnalysisAsync();
         var settingsTask = _settingsReconnectTask;
         if (settingsTask is not null) { try { await settingsTask; } catch (OperationCanceledException) { } }

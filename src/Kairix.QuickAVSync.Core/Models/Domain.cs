@@ -505,6 +505,7 @@ public sealed class AppSettings
     public bool AutoVisual { get; set; } = true;
     public VisualDetectorKind VisualDetector { get; set; } = VisualDetectorKind.HumanClap;
     public AnalysisModeKind AnalysisMode { get; set; } = AnalysisModeKind.HumanClap;
+    public bool AutoLipSync { get; set; } = true;
     public int VisualSensitivity { get; set; } = 50;
     public int AudioSensitivity { get; set; } = 50;
     public int SessionHistoryDepth { get; set; } = 3;

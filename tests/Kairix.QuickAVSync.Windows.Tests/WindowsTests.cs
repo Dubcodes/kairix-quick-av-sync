@@ -925,8 +925,114 @@ public sealed class UniformImageMappingTests
     }
 }
 
+public sealed class MouthRegionGeometryTests
+{
+    [Fact]
+    public void MovePreservesSizeAndClampsEveryEdge()
+    {
+        var source = new NormalizedMouthRegion(.2, .3, .4, .25);
+        var moved = MouthRegionGeometry.Move(source, .15, -.1);
+        Assert.Equal(.35, moved.X, 6); Assert.Equal(.2, moved.Y, 6);
+        Assert.Equal(.4, moved.Width, 6); Assert.Equal(.25, moved.Height, 6);
+        var topLeft = MouthRegionGeometry.Move(source, -1, -1);
+        Assert.Equal((0d, 0d, .4, .25), (topLeft.X, topLeft.Y, topLeft.Width, topLeft.Height));
+        var bottomRight = MouthRegionGeometry.Move(source, 1, 1);
+        Assert.Equal((.6, .75, .4, .25), (bottomRight.X, bottomRight.Y, bottomRight.Width, bottomRight.Height));
+    }
+
+    [Theory]
+    [InlineData(MouthRegionHit.TopLeft, .3, .4, .3, .2)]
+    [InlineData(MouthRegionHit.Top, .2, .4, .4, .2)]
+    [InlineData(MouthRegionHit.TopRight, .2, .4, .5, .2)]
+    [InlineData(MouthRegionHit.Right, .2, .3, .5, .3)]
+    [InlineData(MouthRegionHit.BottomRight, .2, .3, .5, .4)]
+    [InlineData(MouthRegionHit.Bottom, .2, .3, .4, .4)]
+    [InlineData(MouthRegionHit.BottomLeft, .3, .3, .3, .4)]
+    [InlineData(MouthRegionHit.Left, .3, .3, .3, .3)]
+    public void EveryResizeHandleMovesItsExpectedEdges(MouthRegionHit handle, double x, double y, double width, double height)
+    {
+        var resized = MouthRegionGeometry.Resize(new(.2, .3, .4, .3), handle, .1, .1, .05, .05);
+        Assert.Equal(x, resized.X, 6); Assert.Equal(y, resized.Y, 6);
+        Assert.Equal(width, resized.Width, 6); Assert.Equal(height, resized.Height, 6);
+    }
+
+    [Fact]
+    public void ResizeEnforcesMinimumWithoutMovingOppositeEdge()
+    {
+        var resized = MouthRegionGeometry.Resize(new(.2, .3, .1, .1), MouthRegionHit.Left, .2, 0, .05, .04);
+        Assert.Equal(.25, resized.X, 6); Assert.Equal(.05, resized.Width, 6); Assert.Equal(.3, resized.X + resized.Width, 6);
+    }
+
+    [Fact]
+    public void HandleHitTargetsTakePrecedenceOverBodyMove()
+    {
+        var rect = new Rect(100, 100, 300, 160);
+        Assert.Equal(MouthRegionHit.TopLeft, MouthRegionGeometry.HitTest(new(106, 106), rect, 12));
+        Assert.Equal(MouthRegionHit.Body, MouthRegionGeometry.HitTest(new(250, 180), rect, 12));
+        Assert.Equal(MouthRegionHit.None, MouthRegionGeometry.HitTest(new(20, 20), rect, 12));
+        Assert.Equal(8, MouthRegionGeometry.HandleCentres(rect).Count);
+    }
+
+    [Theory]
+    [InlineData(MouthRegionHit.Body, "SizeAll")]
+    [InlineData(MouthRegionHit.TopLeft, "SizeNWSE")]
+    [InlineData(MouthRegionHit.Top, "SizeNS")]
+    [InlineData(MouthRegionHit.TopRight, "SizeNESW")]
+    [InlineData(MouthRegionHit.Right, "SizeWE")]
+    [InlineData(MouthRegionHit.BottomRight, "SizeNWSE")]
+    [InlineData(MouthRegionHit.Bottom, "SizeNS")]
+    [InlineData(MouthRegionHit.BottomLeft, "SizeNESW")]
+    [InlineData(MouthRegionHit.Left, "SizeWE")]
+    [InlineData(MouthRegionHit.None, "Cross")]
+    public void EveryInteractionTargetHasTheExpectedCursor(MouthRegionHit hit, string expected)
+    {
+        Assert.Equal(expected, MouthRegionGeometry.CursorFor(hit).ToString());
+    }
+
+    [Fact]
+    public void CreateNewRegionUsesDisplayedVideoCoordinatesAndMinimumSize()
+    {
+        var display = UniformImageMapping.DisplayRect(1600, 1200, 1920, 1080);
+        var selection = MouthRegionGeometry.RectFromPoints(new(1200, 800), new(400, 300));
+        var region = UniformImageMapping.ToNormalized(selection, display);
+        Assert.True(MouthRegionGeometry.MeetsMinimum(region, display, .02, 8));
+        Assert.False(MouthRegionGeometry.MeetsMinimum(new(.2, .2, .001, .001), display, .02, 8));
+    }
+
+    [Fact]
+    public void NormalizedRegionSurvivesHostResizeAndMaximizeRoundTrips()
+    {
+        var region = new NormalizedMouthRegion(.27, .54, .31, .18);
+        foreach (var display in new[]
+        {
+            UniformImageMapping.DisplayRect(960, 540, 1920, 1080),
+            UniformImageMapping.DisplayRect(1400, 900, 1920, 1080),
+            UniformImageMapping.DisplayRect(2560, 1080, 1920, 1080),
+            UniformImageMapping.DisplayRect(900, 1400, 1920, 1080)
+        })
+        {
+            var restored = UniformImageMapping.ToNormalized(UniformImageMapping.ToDisplay(region, display), display);
+            Assert.Equal(region.X, restored.X, 6); Assert.Equal(region.Y, restored.Y, 6);
+            Assert.Equal(region.Width, restored.Width, 6); Assert.Equal(region.Height, restored.Height, 6);
+        }
+    }
+}
+
 public sealed class LipSyncAnalysisOwnershipTests
 {
+    [Fact]
+    public void AutomaticScheduleStartsOnlyForOneLiveEligibleAnalysis()
+    {
+        Assert.True(LipSyncAutoSchedule.ShouldStart(false, true, true, true, false, true, false));
+        Assert.False(LipSyncAutoSchedule.ShouldStart(false, true, true, true, false, true, true));
+        Assert.False(LipSyncAutoSchedule.ShouldStart(false, false, true, true, false, true, false));
+        Assert.False(LipSyncAutoSchedule.ShouldStart(false, true, false, true, false, true, false));
+        Assert.False(LipSyncAutoSchedule.ShouldStart(false, true, true, false, false, true, false));
+        Assert.False(LipSyncAutoSchedule.ShouldStart(false, true, true, true, true, true, false));
+        Assert.False(LipSyncAutoSchedule.ShouldStart(false, true, true, true, false, false, false));
+        Assert.False(LipSyncAutoSchedule.ShouldStart(true, true, true, true, false, true, false));
+    }
+
     [Fact]
     public void OnlyCurrentRequestForCurrentCaptureDeviceAndModeMayCommit()
     {

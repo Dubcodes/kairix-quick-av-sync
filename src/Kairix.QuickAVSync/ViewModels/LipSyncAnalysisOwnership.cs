@@ -15,3 +15,10 @@ internal sealed class LipSyncAnalysisOwnership
         && string.Equals(ticket.DeviceId, deviceId, StringComparison.Ordinal) && ticket.Mode == AnalysisModeKind.SpeechLipSync
         && mode == AnalysisModeKind.SpeechLipSync;
 }
+
+internal static class LipSyncAutoSchedule
+{
+    public static bool ShouldStart(bool disposing, bool enabled, bool lipSyncMode, bool hasRegion, bool isReview,
+        bool captureRunning, bool analysisRunning) =>
+        !disposing && enabled && lipSyncMode && hasRegion && !isReview && captureRunning && !analysisRunning;
+}

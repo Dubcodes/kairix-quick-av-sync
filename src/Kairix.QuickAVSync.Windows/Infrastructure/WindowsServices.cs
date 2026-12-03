@@ -59,6 +59,7 @@ public sealed class SettingsService(string? path = null) : IDisposable
             VisualDetector = Enum.IsDefined(value.VisualDetector) ? value.VisualDetector : VisualDetectorKind.HumanClap,
             AnalysisMode = value.AnalysisMode == AnalysisModeKind.HumanClap && value.VisualDetector == VisualDetectorKind.FlashTestSignal
                 ? AnalysisModeKind.FlashTestSignal : Enum.IsDefined(value.AnalysisMode) ? value.AnalysisMode : AnalysisModeKind.HumanClap,
+            AutoLipSync = value.AutoLipSync,
             VisualSensitivity = Math.Clamp(value.VisualSensitivity, 0, 100), AudioSensitivity = Math.Clamp(value.AudioSensitivity, 0, 100), RollingBufferSeconds = Math.Clamp(value.RollingBufferSeconds, 1, 30),
             SessionHistoryDepth = value.SessionHistoryDepth switch { 5 => 5, 10 => 10, 20 => 20, _ => 3 },
             ShowAllCaptureModes = value.ShowAllCaptureModes,
