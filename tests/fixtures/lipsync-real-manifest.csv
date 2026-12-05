@@ -1,0 +1,2 @@
+filename,durationSeconds,width,height,frameRate,audioRate,audioChannels,description,groundTruthStatus
+2026-12-04 09-36-51.mp4,66.98,1920,1080,50/1,48000,2,Single-speaker natural talking-head development fixture,unknown absolute / known relative-shift fixture
